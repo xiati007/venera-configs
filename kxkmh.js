@@ -1,6 +1,6 @@
 /** @type {import('./_venera_.js')} */
 /**
- * 开心看漫画 Venera 漫画源 v1.2.0
+ * 开心看漫画 Venera 漫画源 v1.3.0
  *
  * 入口说明：用户提供的 https://kxkmh.xyz/ 是「最新地址发布页」（title
  * 「开心看漫画 - 最新地址发布」），页面只列出两个实际站域名
@@ -65,6 +65,14 @@
  *   全部请求、Referer、绝对化与缓存键随 baseUrl getter 自动跟随；
  * - refresh_domain：callback「从发布页刷新地址」（**callback 必须放 settings 最后**）。
  *
+ * v1.3.0 变更（相对 v1.2.0）：
+ * - **镜像自动切换**：2026-12-20 实测主线路 kxmanhua.com 从本机 TLS 握手被重置
+ *   （域名可解析到 Cloudflare IP，连接被 reset），首页请求失败 → explore 返回空
+ *   → 检测报「漫画列表 Bad state: No sample comics found」。备用 kxmanhua1.com
+ *   全链路正常（首页/列表 24 卡/搜索/详情 341 章）。
+ *   现在 request() 对站点 URL 按「当前域名 → 其余镜像」依次尝试，任一成功即把
+ *   本次会话切到该镜像（Referer 同步改写），主线路恢复后重启 App 自动回到设置域名。
+ *
  * v1.2.0 变更（相对 v1.1.0）：
  * - 目录改为**正序**（第 1 话在前）：站点详情页本身是倒序，源按 epId 数值升序重排；
  * - 按用户要求**移除「排行」分类**（原周榜/月榜/总榜）与 /manga/rank 解析、缓存代码，
@@ -78,7 +86,7 @@
 class KxkmhComicSource extends ComicSource {
   name = "开心看漫画";
   key = "kxkmh";
-  version = "1.2.0";
+  version = "1.3.0";
   minAppVersion = "1.6.0";
   // 动态域名源（可切换镜像），入口元数据留空（与 mwwz / dmmpic 同约定）。
   url = "";
@@ -119,6 +127,8 @@ class KxkmhComicSource extends ComicSource {
    * （防御异常写入），否则回退默认域名；结尾斜杠会被剥除。
    */
   get baseUrl() {
+    // 本次会话自动切换到的可用镜像优先（见 request() 的镜像回退）
+    if (this._activeBase) return this._activeBase;
     const raw = this.loadSetting("base_url");
     const value = raw ? String(raw).trim().replace(/\/+$/, "") : "";
     if (value && /^https?:\/\/[a-z0-9.\-]+(:\d+)?$/i.test(value)) {
@@ -184,33 +194,94 @@ class KxkmhComicSource extends ComicSource {
 
   // ---------------------------------------------------------------- 网络
 
-  /** 统一网络请求：瞬态错误有限重试一次，5xx 有限重试一次，非 2xx 抛错。 */
-  async request(method, url, headers, body) {
-    let lastError = "";
-    for (let attempt = 0; attempt < 2; attempt++) {
-      let res;
-      try {
-        res = await Network.sendRequest(method, url, headers, body);
-      } catch (e) {
-        res = { error: String(e) };
+  /**
+   * 站点域名池：当前域名在前，其后是 select 选项里的全部镜像。
+   * 用于请求失败时自动切换镜像（主线路被墙/证书异常时源仍可用）。
+   */
+  originPool() {
+    const list = [this.baseUrl];
+    const opts =
+      (this.settings && this.settings.base_url && this.settings.base_url.options) || [];
+    for (const o of opts) {
+      const v = o && o.value ? String(o.value).replace(/\/+$/, "") : "";
+      if (v && list.indexOf(v) === -1) list.push(v);
+    }
+    return list;
+  }
+
+  /** 把站点 URL 的前缀从当前域名换成指定域名；非站点 URL 原样返回。 */
+  swapOrigin(url, origin) {
+    const value = String(url || "");
+    if (!origin) return value;
+    if (value.indexOf(origin + "/") === 0) return value;
+    const base = this.baseUrl;
+    if (value.indexOf(base + "/") === 0) return origin + value.slice(base.length);
+    return value;
+  }
+
+  /** Referer 随域名切换（换镜像后仍指向旧域名会被风控）。 */
+  swapReferer(headers, origin) {
+    if (!headers || !headers.Referer || !origin) return headers;
+    const next = Object.assign({}, headers);
+    for (const o of this.originPool()) {
+      if (next.Referer.indexOf(o + "/") === 0) {
+        next.Referer = origin + next.Referer.slice(o.length);
+        break;
       }
-      if (res && res.error) {
-        lastError = String(res.error);
-        if (this.isTransientError(lastError) && attempt === 0) {
+    }
+    return next;
+  }
+
+  /** 本次请求要尝试的域名序列：站点 URL → 当前域名 + 其余镜像；非站点 URL → 单次。 */
+  requestOrigins(url) {
+    const value = String(url || "");
+    const pool = this.originPool();
+    if (!pool.some((o) => value.indexOf(o + "/") === 0)) return [null];
+    return [this.baseUrl].concat(pool.filter((o) => o !== this.baseUrl));
+  }
+
+  /**
+   * 统一网络请求：瞬态错误有限重试一次，5xx 有限重试一次；
+   * 站点 URL 在某个镜像上仍失败时，依次换下一个镜像，任一成功即把本次会话
+   * 切到该镜像（_activeBase）；全部镜像失败才抛错。
+   */
+  async request(method, url, headers, body) {
+    const origins = this.requestOrigins(url);
+    let lastError = "";
+    for (const origin of origins) {
+      const target = origin ? this.swapOrigin(url, origin) : url;
+      const hdrs = origin ? this.swapReferer(headers, origin) : headers;
+      for (let attempt = 0; attempt < 2; attempt++) {
+        let res;
+        try {
+          res = await Network.sendRequest(method, target, hdrs, body);
+        } catch (e) {
+          res = { error: String(e) };
+        }
+        if (res && res.error) {
+          lastError = String(res.error);
+          if (this.isTransientError(lastError) && attempt === 0) {
+            await this.sleep(400);
+            continue;
+          }
+          break; // 换下一个镜像
+        }
+        const status = Number(res && res.status);
+        if (status >= 500 && attempt === 0) {
           await this.sleep(400);
           continue;
         }
-        throw new Error(`网络请求失败：${lastError}（${url}）`);
+        if (!status || status < 200 || status >= 400) {
+          lastError = `HTTP ${status}`;
+          break; // 换下一个镜像
+        }
+        if (origin && origin !== this.baseUrl) {
+          const previous = this.baseUrl;
+          this._activeBase = origin;
+          console.log(`开心看漫画：${previous} 不可达，本次会话切换到 ${origin}`);
+        }
+        return res;
       }
-      const status = Number(res && res.status);
-      if (status >= 500 && attempt === 0) {
-        await this.sleep(400);
-        continue;
-      }
-      if (!status || status < 200 || status >= 400) {
-        throw new Error(`请求失败 HTTP ${status}（${url}）`);
-      }
-      return res;
     }
     throw new Error(`网络请求失败：${lastError}（${url}）`);
   }
@@ -511,34 +582,9 @@ class KxkmhComicSource extends ComicSource {
    * 瞬态错误重试一次；重试后仍失败抛错，避免瞬态错误误缩边界。
    */
   async countListCards(url) {
-    let lastError = "";
-    for (let attempt = 0; attempt < 2; attempt++) {
-      let res;
-      try {
-        res = await Network.sendRequest("GET", url, this.baseHeaders(this.baseUrl + "/"), null);
-      } catch (e) {
-        res = { error: String(e) };
-      }
-      if (res && res.error) {
-        lastError = String(res.error);
-        if (this.isTransientError(lastError) && attempt === 0) {
-          await this.sleep(400);
-          continue;
-        }
-        throw new Error(`边界探测失败：${lastError}（${url}）`);
-      }
-      const status = Number(res && res.status);
-      if (status === 200) {
-        const comics = this.parseCardsFromHtml(String(res.body || ""));
-        return comics.length;
-      }
-      if (status >= 500 && attempt === 0) {
-        await this.sleep(400);
-        continue;
-      }
-      throw new Error(`边界探测异常 HTTP ${status}（${url}）`);
-    }
-    throw new Error(`边界探测失败：${lastError}（${url}）`);
+    // 走统一 request：镜像回退与瞬态重试复用同一套逻辑
+    const res = await this.request("GET", url, this.baseHeaders(this.baseUrl + "/"), null);
+    return this.parseCardsFromHtml(String(res.body || "")).length;
   }
 
   /**
@@ -909,6 +955,8 @@ class KxkmhComicSource extends ComicSource {
           opts.push({ value: origin, text: origin.replace(/^https?:\/\//i, "") + "（发布页新增）" });
         }
         this.settings.base_url.default = origin;
+        // 立即生效：baseUrl getter 优先读 _activeBase（loadSetting 可能返回旧值）
+        this._activeBase = origin;
         console.log(`开心看漫画发布页刷新成功：${origin}`);
         return origin;
       } catch (e) {
