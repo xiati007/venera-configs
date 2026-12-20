@@ -1,6 +1,6 @@
 /** @type {import('./_venera_.js')} */
 /**
- * 开心看漫画 Venera 漫画源 v1.3.0
+ * 开心看漫画 Venera 漫画源 v1.3.1
  *
  * 入口说明：用户提供的 https://kxkmh.xyz/ 是「最新地址发布页」（title
  * 「开心看漫画 - 最新地址发布」），页面只列出两个实际站域名
@@ -65,6 +65,12 @@
  *   全部请求、Referer、绝对化与缓存键随 baseUrl getter 自动跟随；
  * - refresh_domain：callback「从发布页刷新地址」（**callback 必须放 settings 最后**）。
  *
+ * v1.3.1 变更（相对 v1.3.0）：
+ * - 补 `url`（源文件更新地址）。此前 url 留空，App 单源「更新」取
+ *   `updateUrlFor(key) ?? source.url`，两者皆空 → 抛 `Exception: Invalid url config`
+ *   （comic_source_page.dart:113，isHttpSourceUrl 校验）。现在填本文件在
+ *   venera-configs 的 gh-proxy 地址，单源更新可直接下载新版本。
+ *
  * v1.3.0 变更（相对 v1.2.0）：
  * - **镜像自动切换**：2026-12-20 实测主线路 kxmanhua.com 从本机 TLS 握手被重置
  *   （域名可解析到 Cloudflare IP，连接被 reset），首页请求失败 → explore 返回空
@@ -86,10 +92,10 @@
 class KxkmhComicSource extends ComicSource {
   name = "开心看漫画";
   key = "kxkmh";
-  version = "1.3.0";
+  version = "1.3.1";
   minAppVersion = "1.6.0";
-  // 动态域名源（可切换镜像），入口元数据留空（与 mwwz / dmmpic 同约定）。
-  url = "";
+  // 更新地址（App「更新」按钮下载用；运行期请求地址仍由 settings.base_url 决定）。
+  url = "https://gh-proxy.com/https://raw.githubusercontent.com/xiati007/venera-configs/main/kxkmh.js";
 
   /**
    * 源设置：
